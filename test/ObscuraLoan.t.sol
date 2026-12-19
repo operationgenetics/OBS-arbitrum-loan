@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
 import "../src/ObscuraLoan.sol";
+import "../src/ObscuraAiOracle.sol";
 import "./Helpers.sol";
 
 contract Base is Test {
@@ -13,9 +14,6 @@ contract Base is Test {
     address carol = address(0xCA401); // staker
     address bob   = address(0xB0B);   // borrower
     address liq   = address(0x1119);  // liquidator
-
-    uint256 aiKey = 0xA1;
-    address aiOracle;
 
     bytes32[67] EMPTY;
 
@@ -39,9 +37,8 @@ contract Base is Test {
 
     function setUp() public virtual {
         clockNow = block.timestamp;
-        aiOracle = vm.addr(aiKey);
         obs  = new MockOBS();
-        pool = new ObscuraLoan(address(obs), aiOracle);
+        pool = new ObscuraLoan(address(obs));
 
         address[4] memory who = [alice, carol, bob, liq];
         for (uint256 i = 0; i < who.length; i++) {
@@ -250,16 +247,6 @@ contract TopTierTest is Base {
         pool.requestLoan(150e18, 100e18, ObscuraLoan.LoanTerm.Days30, bytes32(0), EMPTY);
     }
 
-    function test_Gate_AiAloneCannotUnlockTopTier() public {
-        // Push bob to a full 850 EFFECTIVE score using only the AI oracle.
-        _signAi(bob, 50, 0, block.timestamp + 1 days);
-        // earned score is still 500, so the on-chain gate must hold.
-        assertEq(pool.creditScore(bob), 550);
-        vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(ObscuraLoan.TopTierLocked.selector, "onchain-score"));
-        pool.requestLoan(150e18, 100e18, ObscuraLoan.LoanTerm.Days30, bytes32(0), EMPTY);
-    }
-
     function test_Gate_PqcKeyRequired() public {
         _climbTo850(bob);
         vm.prank(bob);
@@ -316,7 +303,11 @@ contract TopTierTest is Base {
     ///      apply to it. It previously did not.
     function test_Tier3IsAlsoSubjectToUnsecuredCap() public {
         _climbToTier3(bob);
-        assertEq(pool.scoreLtvCeiling(bob), 12_500);
+        // AI may lift the effective score (and ceiling) further, but the
+        // 125%-LTV product is still explicitly gated below the top tier.
+        assertGe(pool.earnedScore(bob), 800);
+        assertLt(pool.earnedScore(bob), 850);
+        assertGe(pool.scoreLtvCeiling(bob), 12_500);
 
         // unsecured = principal/5 at 125% LTV; size it past the 10% cap.
         uint256 unsecuredCap = (pool.totalPoolAssets() * 1_000) / 10_000;
@@ -343,20 +334,6 @@ contract TopTierTest is Base {
         (bool ok, string memory why) = pool.loanEligibility(bob, 150e18, 100e18);
         assertFalse(ok);
         assertEq(why, "onchain-score");
-    }
-
-    function _signAi(address who, int256 delta, uint256 nonce, uint256 expiry) internal {
-        bytes32 structHash = keccak256(abi.encode(
-            keccak256("AiScore(address borrower,int256 delta,uint256 nonce,uint256 expiry)"),
-            who, delta, nonce, expiry
-        ));
-        bytes32 domain = keccak256(abi.encode(
-            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-            keccak256("ObscuraLoan"), keccak256("1"), block.chainid, address(pool)
-        ));
-        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domain, structHash));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aiKey, digest);
-        pool.applyAiScore(who, delta, nonce, expiry, abi.encodePacked(r, s, v));
     }
 }
 
@@ -430,7 +407,7 @@ contract StakerTest is Base {
     }
 
     function test_FirstDepositorInflationAttackNotProfitable() public {
-        ObscuraLoan fresh = new ObscuraLoan(address(obs), aiOracle);
+        ObscuraLoan fresh = new ObscuraLoan(address(obs));
         vm.startPrank(bob);
         obs.approve(address(fresh), type(uint256).max);
         fresh.stake(1e15, bytes32(0), EMPTY); // minimum stake
@@ -520,14 +497,6 @@ contract LiquidationTest is Base {
         pool.liquidate(bob);
         assertLt(pool.earnedScore(bob), before);
         assertGe(pool.earnedScore(bob), 500);
-    }
-
-    function test_DefaultVoidsAiUplift() public {
-        _borrow(bob, 1_000e18, 4_000e18, ObscuraLoan.LoanTerm.Days30);
-        _advance(38 days);
-        vm.prank(liq);
-        pool.liquidate(bob);
-        assertEq(pool.aiDeltaExpiry(bob), 0);
     }
 
     /// @dev The waterfall result is filled in by an internal helper via a
@@ -677,50 +646,74 @@ contract ScoreTest is Base {
         assertEq(pool.scoreLtvCeiling(bob), 15_000);
     }
 
-    function test_AiDeltaIsBounded() public {
-        vm.expectRevert(ObscuraLoan.AiDeltaOutOfRange.selector);
-        _signAi(bob, 500, 0, block.timestamp + 1 days);
+    function test_OnChainAiOracleRewardsGoodCreditAndStaysBounded() public {
+        assertEq(pool.aiDelta(bob), 0);
+        assertEq(pool.creditScore(bob), 500);
+
+        _borrow(bob, 1_000e18, 4_000e18, ObscuraLoan.LoanTerm.Days90);
+        _advance(45 days);
+        _repay(bob, 1_000e18);
+
+        // 1 completed interest-paying loan: +3 repayment, +8 interest (>=10 OBS),
+        // +1 tenure month => +12. Earned score grew 500 -> 520; effective 532.
+        assertEq(pool.fullRepayments(bob), 1);
+        assertEq(pool.totalInterestPaid(bob), 61_643_835_616_438_356_164);
+        assertEq(pool.aiDelta(bob), 12);
+        assertEq(pool.earnedScore(bob), 520);
+        assertEq(pool.creditScore(bob), 532);
     }
 
-    function test_AiDeltaExpires() public {
-        _signAi(bob, 50, 0, block.timestamp + 1 days);
-        assertEq(pool.creditScore(bob), 550);
-        _advance(2 days);
-        assertEq(pool.creditScore(bob), 500, "expired AI score still applied");
+    function test_OnChainAiOraclePqcEnrolmentSignal() public {
+        _enrolPqc(bob);
+        assertEq(pool.aiDelta(bob), 5);
+        assertEq(pool.creditScore(bob), 505);
+
+        // Positive AI delta is live, but cannot satisfy the earned-score gate.
+        (bool ok, string memory why) = pool.loanEligibility(bob, 150e18, 100e18);
+        assertFalse(ok);
+        assertEq(why, "onchain-score");
     }
 
-    function test_AiSignatureFromWrongKeyRejected() public {
-        bytes32 digest = _aiDigest(bob, 50, 0, block.timestamp + 1 days);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xBAD, digest);
-        vm.expectRevert(ObscuraLoan.AiSignatureInvalid.selector);
-        pool.applyAiScore(bob, 50, 0, block.timestamp + 1 days, abi.encodePacked(r, s, v));
+    function test_OnChainAiOracleCountsPreServicedLoanAtClose() public {
+        _borrow(bob, 1_000e18, 4_000e18, ObscuraLoan.LoanTerm.Days90);
+        _advance(45 days);
+        (, uint256 interest) = pool.debtOf(bob);
+        _payInterest(bob, interest);
+        _repay(bob, 1_000e18);
+        assertEq(pool.fullRepayments(bob), 1);
+        assertEq(pool.totalInterestPaid(bob), interest);
+        assertGt(pool.aiDelta(bob), 0);
     }
 
-    function test_AiAttestationNotReplayable() public {
-        uint256 exp = block.timestamp + 1 days;
-        bytes32 digest = _aiDigest(bob, 50, 0, exp);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aiKey, digest);
-        bytes memory sig = abi.encodePacked(r, s, v);
-        pool.applyAiScore(bob, 50, 0, exp, sig);
-        vm.expectRevert(ObscuraLoan.AiSignatureInvalid.selector);
-        pool.applyAiScore(bob, 50, 0, exp, sig);
+    function test_OnChainAiOraclePenalisesDefault() public {
+        _borrow(bob, 1_000e18, 4_000e18, ObscuraLoan.LoanTerm.Days30);
+        _advance(38 days);
+        vm.prank(liq);
+        pool.liquidate(bob);
+        assertEq(pool.defaults(bob), 1);
+        assertEq(pool.aiDelta(bob), -25);
+        // Effective score is clamped at the 500 floor.
+        assertEq(pool.creditScore(bob), 500);
     }
 
-    function _aiDigest(address who, int256 delta, uint256 nonce, uint256 expiry)
-        internal view returns (bytes32)
-    {
-        bytes32 structHash = keccak256(abi.encode(
-            keccak256("AiScore(address borrower,int256 delta,uint256 nonce,uint256 expiry)"),
-            who, delta, nonce, expiry));
-        bytes32 domain = keccak256(abi.encode(
-            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-            keccak256("ObscuraLoan"), keccak256("1"), block.chainid, address(pool)));
-        return keccak256(abi.encodePacked("\x19\x01", domain, structHash));
-    }
+    function test_OnChainAiOracleHardBounds() public {
+        IObscuraAiOracle oracle = IObscuraAiOracle(pool.AI_ORACLE());
+        IObscuraAiOracle.CreditFeatures memory f = IObscuraAiOracle.CreditFeatures({
+            earnedScore: 800,
+            fullRepayments: 99,
+            defaults: 0,
+            interestPaid: 1e36,
+            tenure: 3650 days,
+            pqcEnrolled: true
+        });
+        assertEq(oracle.scoreAdjustment(f), 50);
 
-    function _signAi(address who, int256 delta, uint256 nonce, uint256 expiry) internal {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aiKey, _aiDigest(who, delta, nonce, expiry));
-        pool.applyAiScore(who, delta, nonce, expiry, abi.encodePacked(r, s, v));
+        f.fullRepayments = 0;
+        f.interestPaid = 0;
+        f.tenure = 0;
+        f.pqcEnrolled = false;
+        f.defaults = 99;
+        assertEq(oracle.scoreAdjustment(f), -50);
     }
 }
 
@@ -858,12 +851,12 @@ contract TermsAndDeployTest is Base {
 
     function test_DeployRevertsIfObsNotDeployed() public {
         vm.expectRevert(ObscuraLoan.TokenNotDeployed.selector);
-        new ObscuraLoan(address(0), aiOracle); // placeholder has no code in tests
+        new ObscuraLoan(address(0)); // placeholder has no code in tests
     }
 
     function test_FeeOnTransferTokenRejectedAtBorrow() public {
         FeeOnTransferOBS fot = new FeeOnTransferOBS();
-        ObscuraLoan p = new ObscuraLoan(address(fot), aiOracle);
+        ObscuraLoan p = new ObscuraLoan(address(fot));
         fot.transfer(alice, 10_000_000e18);
         fot.transfer(bob,    1_000_000e18);
         vm.startPrank(alice);
@@ -877,8 +870,27 @@ contract TermsAndDeployTest is Base {
         vm.stopPrank();
     }
 
+    function test_AiOracleIsOnChainAndEnabled() public view {
+        address oracle = pool.AI_ORACLE();
+        assertTrue(oracle != address(0), "AI oracle not wired");
+        assertGt(oracle.code.length, 0, "AI oracle has no code");
+        assertTrue(pool.AI_ORACLE_ENABLED(), "AI oracle disabled");
+        assertEq(pool.AI_MAX_DELTA(), 50);
+        assertEq(pool.aiModelVersion(), "obscura-onchain-ai-v1");
+    }
+
     function test_NoOwnerOrPauseSurface() public view {
-        // Fully immutable: the only privileged key is the bounded AI oracle.
-        assertEq(pool.AI_ORACLE(), aiOracle);
+        // Fully immutable: no owner, no pause, no upgrade, no off-chain signer.
+        // The AI oracle is an immutable on-chain contract with no admin.
+        (bool hasOwner,) = address(pool).staticcall(abi.encodeWithSignature("owner()"));
+        (bool hasPause,) = address(pool).staticcall(abi.encodeWithSignature("pause()"));
+        (bool hasAiApply,) = address(pool).staticcall(
+            abi.encodeWithSignature("applyAiScore(address,int256,uint256,uint256,bytes)")
+        );
+        assertFalse(hasOwner, "owner() must not exist");
+        assertFalse(hasPause, "pause() must not exist");
+        assertFalse(hasAiApply, "off-chain AI scoring must not exist");
+        assertTrue(pool.AI_ORACLE() != address(0), "on-chain AI oracle must exist");
+        assertTrue(pool.AI_ORACLE_ENABLED(), "on-chain AI oracle must be enabled");
     }
 }

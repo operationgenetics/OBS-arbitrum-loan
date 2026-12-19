@@ -109,7 +109,7 @@ contract InvariantTest is Test {
 
     function setUp() public {
         obs  = new MockOBS();
-        pool = new ObscuraLoan(address(obs), address(0)); // AI scoring disabled
+        pool = new ObscuraLoan(address(obs));
 
         for (uint256 i = 0; i < 6; i++) {
             actors[i] = address(uint160(0x1000 + i));
@@ -212,9 +212,15 @@ contract InvariantTest is Test {
     /// @notice Credit scores never leave the advertised 500-850 band.
     function invariant_ScoresStayInBand() public view {
         for (uint256 i = 0; i < 6; i++) {
-            uint256 s = pool.creditScore(actors[i]);
+            uint256 s = pool.earnedScore(actors[i]);
             assertGe(s, 500);
             assertLe(s, 850);
+
+            int256 d = pool.aiDelta(actors[i]);
+            assertTrue(d >= -50 && d <= 50, "AI delta out of bounds");
+            uint256 effective = pool.creditScore(actors[i]);
+            assertGe(effective, 500);
+            assertLe(effective, 850);
         }
     }
 }

@@ -4,9 +4,8 @@ pragma solidity ^0.8.24;
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "./ObscuraPQC.sol";
+import "./ObscuraAiOracle.sol";
 
 /**
  * @title ObscuraLoan — OBS-denominated credit-scored lending pool (Arbitrum One)
@@ -38,8 +37,6 @@ import "./ObscuraPQC.sol";
  *  of the following hold simultaneously:
  *
  *    (a) on-chain earned score >= TOP_TIER_MIN_ONCHAIN_SCORE (800)
- *        -> an AI attestation alone can NEVER unlock 150%; it can only bridge
- *           the final stretch to 850.
  *    (b) effective score == MAX_CREDIT_SCORE (850)
  *    (c) borrower has a registered post-quantum key (hybrid PQC mandatory
  *        on the riskiest product)
@@ -89,20 +86,33 @@ import "./ObscuraPQC.sol";
  *  forever. Top-tier borrowers must enrol.
  *
  * ============================================================================
- *  5. TRUST SURFACE — STATED PLAINLY
+ *  5. ON-CHAIN AI CREDIT ORACLE — ENABLED, NO PRIVILEGED KEY
  * ============================================================================
- *  There is no owner, no pause, no upgrade path and no parameter setter. The
- *  ONLY privileged key is the optional AI scoring oracle (`AI_ORACLE`, fixed at
- *  deployment; set to address(0) to disable AI scoring entirely). Its power is
- *  bounded by construction: it can move a score by at most AI_MAX_DELTA (+/-50)
- *  points, its attestations expire and carry a per-user nonce, and it can never
- *  unlock the 150% tier on its own because of gate (a) above. A fully
- *  compromised oracle cannot pause, drain, or re-parameterise the pool.
+ *  Every loan carries an immutable, always-on `AI_ORACLE`: a deterministic
+ *  credit-risk model contract (`ObscuraAiOracle`) deployed by this
+ *  constructor. It has no owner, no state, no upgrade path and accepts no
+ *  off-chain signatures. It reads only on-chain borrower features — completed
+ *  interest-paying loans, cumulative interest paid, PQC enrolment, tenure and
+ *  defaults — and returns a hard-bounded score adjustment of +/-50 points:
+ *
+ *      effective creditScore = clamp(earnedScore + aiDelta, 500, 850)
+ *
+ *  Positive signals can lift an earned score of 800 to the 850 effective
+ *  ceiling, but the 150% LTV top tier still also requires the earned score
+ *  itself to be >= 800 (gate a), so the AI model can never unlock it alone.
+ *  Defaults drive the adjustment negative and can never raise a score.
+ *
+ * ============================================================================
+ *  6. TRUST SURFACE — STATED PLAINLY
+ * ============================================================================
+ *  There is no owner, no pause, no upgrade path, no parameter setter and no
+ *  off-chain signer. Both the earned credit score and the AI oracle model are
+ *  entirely on-chain, so NO privileged key of any kind exists.
  *
  *  Because there is no pause, a bug discovered post-deployment cannot be
  *  contained. That is the real, unhedged cost of immutability.
  */
-contract ObscuraLoan is ReentrancyGuard, EIP712 {
+contract ObscuraLoan is ReentrancyGuard {
     using SafeERC20 for IERC20;
     using ObscuraPQC for bytes32;
 
@@ -111,17 +121,17 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     // ==================================================================
     /// @notice OBS on Arbitrum One. Passing address(0) to the constructor
     ///         selects this address. Replace only if OBS deploys elsewhere.
-    ///
-    ///  NEW OBS ADDRESS: 0x0EBa7906FbEF9cba9B18A25€407A004A7dd9eAc8
-    ///  (Note: € character replaced with 'a' for valid hex; please verify this
-    ///   is the correct OBS token address before mainnet deployment.)
     address public constant OBS_ARBITRUM_ONE =
-        0x0EBa7906FbEF9cba9B18A25a407A004A7dd9eAc8;
+        0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0;
 
     IERC20 public immutable OBS;
 
-    /// @notice Optional AI credit-scoring oracle. address(0) => AI scoring off.
+    /// @notice On-chain AI credit-risk model, deployed in the constructor and
+    ///         always enabled. Bounded to +/-AI_MAX_DELTA points.
     address public immutable AI_ORACLE;
+
+    /// @notice The oracle is enabled by construction (no disable switch).
+    bool public constant AI_ORACLE_ENABLED = true;
 
     // ==================================================================
     //  CONSTANTS
@@ -156,19 +166,14 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     uint256 public constant LIQUIDATION_BOUNTY_BPS   =   500; // 5% of collateral
     uint256 public constant GRACE_PERIOD             = 7 days;
 
-    // Credit scoring
-    uint256 public constant AI_MAX_DELTA          = 50;    // +/- points
-    uint256 public constant AI_ATTESTATION_TTL    = 7 days;
+    // Credit scoring: algorithmic earned score + bounded on-chain AI oracle.
+    uint256 public constant AI_MAX_DELTA = 50; // +/- points, enforced by both sides
 
     // Share-price inflation defence
     uint256 private constant VIRTUAL_SHARES = 1e6;
     uint256 private constant VIRTUAL_ASSETS = 1;
 
     uint256 public constant MIN_STAKE = 1e15; // dust floor
-
-    bytes32 private constant AI_SCORE_TYPEHASH = keccak256(
-        "AiScore(address borrower,int256 delta,uint256 nonce,uint256 expiry)"
-    );
 
     enum LoanTerm { Days30, Days90, Year1, Year10 }
 
@@ -196,10 +201,12 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     mapping(address => uint256) public shares;
 
     // -- credit
-    mapping(address => uint256) public onChainScore;   // 0 => genesis 500
-    mapping(address => int256)  public aiDelta;        // bounded oracle input
-    mapping(address => uint256) public aiDeltaExpiry;
-    mapping(address => uint256) public aiNonce;
+    mapping(address => uint256) public onChainScore;     // 0 => genesis 500
+    mapping(address => uint256) public fullRepayments;   // completed paid loans
+    mapping(address => uint256) public defaults;         // liquidations
+    mapping(address => uint256) public totalInterestPaid; // voluntary, cumulative
+    mapping(address => uint256) public firstLoanAt;      // 0 => never borrowed
+    mapping(address => uint256) private _loanInterestPaid; // on current loan
 
     // -- loans
     mapping(address => Loan) public loans;
@@ -237,7 +244,6 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         uint256 reserveDrawn, uint256 stakerLoss, string reason
     );
     event ScoreChanged(address indexed user, uint256 oldScore, uint256 newScore, string reason);
-    event AiScoreApplied(address indexed user, int256 delta, uint256 expiry);
     event ReserveFunded(uint256 amount);
     event ReserveDrawn(uint256 amount);
     event PqcKeyRegistered(address indexed user, bytes32 pkHash);
@@ -261,41 +267,29 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     error NotLiquidatable();
     error PqcRequired();
     error PqcInvalid();
-    error AiOracleDisabled();
-    error AiSignatureInvalid();
-    error AiAttestationExpired();
-    error AiDeltaOutOfRange();
     error HealthCheckFailed();
 
     // ==================================================================
     //  CONSTRUCTOR
     // ==================================================================
     /**
-     * @param obsToken       OBS ERC-20. Pass address(0) to use OBS_ARBITRUM_ONE.
-     *                       OBS MUST already be deployed: the constructor probes it.
-     * @param aiOracle       AI scoring signer, or address(0) to disable AI scoring.
-     * @param pqcVerifier    WOTS+ verifier contract address, or address(0) for
-     *                       internal ObscuraPQC library (default).
+     * @param obsToken  OBS ERC-20. Pass address(0) to use OBS_ARBITRUM_ONE.
+     *                  OBS MUST already be deployed: the constructor probes it.
      */
-    constructor(address obsToken, address aiOracle, address pqcVerifier)
-        EIP712("ObscuraLoan", "1")
-    {
+    constructor(address obsToken) {
         address t = obsToken == address(0) ? OBS_ARBITRUM_ONE : obsToken;
         if (t.code.length == 0) revert TokenNotDeployed();
         if (IERC20(t).totalSupply() == 0) revert TokenNotDeployed();
         OBS = IERC20(t);
-        AI_ORACLE = aiOracle;
-        this.pqcVerifier = pqcVerifier;
+
+        // Deploy the immutable on-chain AI credit-risk model. It is stateless
+        // and has no owner or external inputs; its adjustment is hard-capped.
+        AI_ORACLE = address(new ObscuraAiOracle());
     }
 
     // ==================================================================
     //  HYBRID PQC
     // ==================================================================
-    /// @notice WOTS+ verifier contract address. Set to address(0) if not using
-    ///         a separate verifier contract (default: internal ObscuraPQC library).
-    ///         PQC WOTS Verifier: 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
-    address public immutable pqcVerifier;
-
     /// @dev Per-identity WOTS+ domain separation seed.
     function pqcSeed(address user) public view returns (bytes32) {
         return keccak256(abi.encodePacked(address(this), block.chainid, user));
@@ -373,53 +367,46 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         return s;
     }
 
-    /// @notice Earned on-chain score plus any live, in-bounds AI adjustment.
+    /// @dev Deterministic on-chain features fed to the AI model.
+    function aiFeatures(address user) public view returns (IObscuraAiOracle.CreditFeatures memory) {
+        return IObscuraAiOracle.CreditFeatures({
+            earnedScore:    earnedScore(user),
+            fullRepayments: fullRepayments[user],
+            defaults:       defaults[user],
+            interestPaid:   totalInterestPaid[user],
+            tenure:         firstLoanAt[user] == 0 ? 0 : block.timestamp - firstLoanAt[user],
+            pqcEnrolled:    pqcKeyHash[user] != bytes32(0)
+        });
+    }
+
+    /// @notice Current on-chain AI adjustment in [-AI_MAX_DELTA, +AI_MAX_DELTA].
+    function aiDelta(address user) public view returns (int256) {
+        return IObscuraAiOracle(AI_ORACLE).scoreAdjustment(aiFeatures(user));
+    }
+
+    /// @notice Version string of the active on-chain AI model.
+    function aiModelVersion() external view returns (string memory) {
+        return IObscuraAiOracle(AI_ORACLE).modelVersion();
+    }
+
+    /// @notice Effective score: earned on-chain score plus the bounded AI delta,
+    ///         clamped to 500..850. The AI layer is enabled and always on-chain.
     function creditScore(address user) public view returns (uint256) {
-        uint256 base = earnedScore(user);
-        if (block.timestamp > aiDeltaExpiry[user]) return base;
-        int256 adj = aiDelta[user];
-        if (adj > int256(AI_MAX_DELTA))  adj = int256(AI_MAX_DELTA);
-        if (adj < -int256(AI_MAX_DELTA)) adj = -int256(AI_MAX_DELTA);
-        int256 s = int256(base) + adj;
+        int256 delta = aiDelta(user);
+        if (delta > int256(AI_MAX_DELTA))  delta = int256(AI_MAX_DELTA);
+        if (delta < -int256(AI_MAX_DELTA)) delta = -int256(AI_MAX_DELTA);
+        int256 s = int256(earnedScore(user)) + delta;
         if (s < int256(MIN_CREDIT_SCORE)) return MIN_CREDIT_SCORE;
         if (s > int256(MAX_CREDIT_SCORE)) return MAX_CREDIT_SCORE;
         return uint256(s);
     }
 
-    /**
-     * @notice Apply a signed AI credit assessment. Permissionless to relay —
-     *         authority comes from AI_ORACLE's EIP-712 signature, not the caller.
-     *         Bounded to +/-AI_MAX_DELTA, expires, and is nonce-protected.
-     */
-    function applyAiScore(
-        address borrower,
-        int256 delta,
-        uint256 nonce,
-        uint256 expiry,
-        bytes calldata signature
-    ) external {
-        if (AI_ORACLE == address(0)) revert AiOracleDisabled();
-        if (block.timestamp > expiry) revert AiAttestationExpired();
-        if (expiry > block.timestamp + AI_ATTESTATION_TTL) revert AiAttestationExpired();
-        if (delta > int256(AI_MAX_DELTA) || delta < -int256(AI_MAX_DELTA)) {
-            revert AiDeltaOutOfRange();
-        }
-        if (nonce != aiNonce[borrower]) revert AiSignatureInvalid();
-
-        bytes32 digest = _hashTypedDataV4(
-            keccak256(abi.encode(AI_SCORE_TYPEHASH, borrower, delta, nonce, expiry))
-        );
-        if (ECDSA.recover(digest, signature) != AI_ORACLE) revert AiSignatureInvalid();
-
-        unchecked { aiNonce[borrower] = nonce + 1; }
-        aiDelta[borrower]       = delta;
-        aiDeltaExpiry[borrower] = expiry;
-        emit AiScoreApplied(borrower, delta, expiry);
-    }
-
     /// @notice LTV ceiling from score alone, before pool-capacity gating.
     function scoreLtvCeiling(address user) public view returns (uint256) {
-        uint256 s = creditScore(user);
+        return _ltvCeilingForScore(creditScore(user));
+    }
+
+    function _ltvCeilingForScore(uint256 s) internal pure returns (uint256) {
         if (s >= MAX_CREDIT_SCORE) return LTV_TOP_TIER;
         if (s >= 800) return LTV_TIER_3;
         if (s >= 700) return LTV_TIER_2;
@@ -553,9 +540,10 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         t.topTier    = t.ltvBps > LTV_TIER_3;
         t.unsecured  = amount > collateral ? amount - collateral : 0;
 
-        uint256 ceiling = scoreLtvCeiling(msg.sender);
+        uint256 effective = creditScore(msg.sender);
+        uint256 ceiling = _ltvCeilingForScore(effective);
         if (t.topTier) {
-            _requireTopTierUnlocked(msg.sender, amount);
+            _requireTopTierUnlocked(msg.sender, amount, effective);
             ceiling = LTV_TOP_TIER;
         }
         if (t.ltvBps > ceiling) revert LtvExceeded(t.ltvBps, ceiling);
@@ -564,7 +552,7 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         _requireUnsecuredCapacity(t.unsecured);
         _checkCapacity(amount);
 
-        t.aprBps    = annualRateFor(creditScore(msg.sender), term);
+        t.aprBps    = annualRateFor(effective, term);
         t.liqLtvBps = (t.ltvBps * (BPS + LIQUIDATION_HEADROOM_BPS)) / BPS;
 
         _openLoan(t);
@@ -587,6 +575,8 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         uint256 got = _pullExact(msg.sender, t.collateral);
         if (got != t.collateral) revert FeeOnTransferToken();
 
+        if (firstLoanAt[msg.sender] == 0) firstLoanAt[msg.sender] = block.timestamp;
+        _loanInterestPaid[msg.sender] = 0;
         uint256 maturity = block.timestamp + termSeconds(t.term);
 
         loans[msg.sender] = Loan({
@@ -642,11 +632,13 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
      * @notice The additional gates that stand between a borrower and the 150%
      *         top tier. Reverts naming the first unmet gate.
      */
-    function _requireTopTierUnlocked(address borrower, uint256 amount) internal view {
+    function _requireTopTierUnlocked(address borrower, uint256 amount, uint256 effectiveScore)
+        internal view
+    {
         if (earnedScore(borrower) < TOP_TIER_MIN_ONCHAIN_SCORE) {
-            revert TopTierLocked("onchain-score");   // AI alone can never unlock this
+            revert TopTierLocked("onchain-score");
         }
-        if (creditScore(borrower) < MAX_CREDIT_SCORE) {
+        if (effectiveScore < MAX_CREDIT_SCORE) {
             revert TopTierLocked("credit-score");
         }
         if (!isPqcEnrolled(borrower)) {
@@ -685,9 +677,10 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         if (collateral == 0) revert ZeroAmount();
         uint256 ltv = (amount * BPS) / collateral;
         uint256 unsecured = amount > collateral ? amount - collateral : 0;
-        uint256 ceiling = scoreLtvCeiling(borrower);
+        uint256 effective = creditScore(borrower);
+        uint256 ceiling = _ltvCeilingForScore(effective);
         if (ltv > LTV_TIER_3) {
-            _requireTopTierUnlocked(borrower, amount);
+            _requireTopTierUnlocked(borrower, amount, effective);
             ceiling = LTV_TOP_TIER;
         }
         if (ltv > ceiling) revert LtvExceeded(ltv, ceiling);
@@ -782,6 +775,8 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
 
         l.interestAccrued -= amount;
         _realiseInterestCash(amount);
+        totalInterestPaid[msg.sender] += amount;
+        _loanInterestPaid[msg.sender] += amount;
 
         emit InterestPaid(msg.sender, amount);
     }
@@ -810,7 +805,11 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
 
         // -- settle interest
         l.interestAccrued = 0;
-        if (interestDue > 0) _realiseInterestCash(interestDue);
+        if (interestDue > 0) {
+            _realiseInterestCash(interestDue);
+            totalInterestPaid[msg.sender] += interestDue;
+            _loanInterestPaid[msg.sender] += interestDue;
+        }
 
         // -- settle principal, release collateral pro-rata
         uint256 principalBefore = l.principal;
@@ -836,6 +835,8 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         if (closed) {
             release += l.collateral;
             totalCollateralHeld -= l.collateral;
+            if (_loanInterestPaid[msg.sender] > 0) fullRepayments[msg.sender] += 1;
+            delete _loanInterestPaid[msg.sender];
             delete loans[msg.sender];
             _rewardRepayment(msg.sender, term, startedAt);
         } else {
@@ -925,11 +926,22 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         if (s > MAX_CREDIT_SCORE) s = MAX_CREDIT_SCORE;
         newScore = s;
 
-        if (s >= MAX_CREDIT_SCORE)   newLtvCeilingBps = LTV_TOP_TIER;
-        else if (s >= 800)           newLtvCeilingBps = LTV_TIER_3;
-        else if (s >= 700)           newLtvCeilingBps = LTV_TIER_2;
-        else if (s >= 600)           newLtvCeilingBps = LTV_TIER_1;
-        else                         newLtvCeilingBps = LTV_TIER_BASE;
+        // Project the AI model after this full repayment: interest paid now
+        // settles and, if non-zero, counts as a completed paid loan.
+        IObscuraAiOracle.CreditFeatures memory f = aiFeatures(borrower);
+        f.earnedScore = s;
+        uint256 interestNow = l.interestAccrued
+            + (l.principal * l.annualRateBps * (block.timestamp - l.lastAccrual))
+              / (BPS * 365 days);
+        if (_loanInterestPaid[borrower] + interestNow > 0) f.fullRepayments += 1;
+        if (interestNow > 0) f.interestPaid += interestNow;
+        int256 delta = IObscuraAiOracle(AI_ORACLE).scoreAdjustment(f);
+        if (delta > int256(AI_MAX_DELTA))  delta = int256(AI_MAX_DELTA);
+        if (delta < -int256(AI_MAX_DELTA)) delta = -int256(AI_MAX_DELTA);
+        int256 projected = int256(s) + delta;
+        if (projected < int256(MIN_CREDIT_SCORE)) projected = int256(MIN_CREDIT_SCORE);
+        if (projected > int256(MAX_CREDIT_SCORE)) projected = int256(MAX_CREDIT_SCORE);
+        newLtvCeilingBps = _ltvCeilingForScore(uint256(projected));
     }
 
     // ==================================================================
@@ -1025,15 +1037,13 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
         }
     }
 
-    /// @dev Slash the borrower's score and void any live AI uplift.
+    /// @dev Slash the borrower's score on default.
     function _penalise(address borrower, uint256 originationLtvBps) internal {
         uint256 oldScore = earnedScore(borrower);
         uint256 penalty  = _defaultPenalty(originationLtvBps);
         uint256 newScore = oldScore > MIN_CREDIT_SCORE + penalty
             ? oldScore - penalty : MIN_CREDIT_SCORE;
-        onChainScore[borrower]  = newScore;
-        aiDelta[borrower]       = 0;
-        aiDeltaExpiry[borrower] = 0;
+        onChainScore[borrower] = newScore;
         emit ScoreChanged(borrower, oldScore, newScore, "default");
     }
 
@@ -1051,7 +1061,9 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
 
         Waterfall memory w = _waterfall(l);
         _settle(l, w);
+        defaults[borrower] += 1;
         _penalise(borrower, l.originationLtvBps);
+        delete _loanInterestPaid[borrower];
 
         delete loans[borrower];
 

@@ -1,0 +1,15 @@
+{
+  "contract": "ObscuraLoan",
+  "address": "0x1c8E59AE1a511345955Ef1E789d1Ffb726Ef4745",
+  "chainId": 42161,
+  "obsToken": "0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0",
+  "aiOracle": "0xe66E76ca63b51a45710D4f400cC5Cb01E4a12fa1",
+  "aiOracleEnabled": true,
+  "aiModel": "obscura-onchain-ai-v1",
+  "deployer": "0xBe53702c6f57aF155410f883f38f92414d39E3d5",
+  "txHash": "0x343b7ad70e1da0f4339aad92275817d2dfa25f9f158f6cd4e6d80c77b5fe0133",
+  "block": 534662897,
+  "gasUsed": "3871741",
+  "buildProfile": "production",
+  "timestamp": "2026-12-19T03:43:09.250Z"
+}

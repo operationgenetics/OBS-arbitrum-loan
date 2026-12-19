@@ -37,7 +37,7 @@ contract ForkArbitrumTest is Test {
         } catch {
             return;
         }
-        pool = new ObscuraLoan(OBS_ADDR, address(0));
+        pool = new ObscuraLoan(OBS_ADDR);
         _fund(alice, 20_000_000e18);
         _fund(bob,   20_000_000e18);
         _fund(liq,    1_000_000e18);
@@ -77,9 +77,12 @@ contract ForkArbitrumTest is Test {
 
     function test_Fork_DeployUsesPlaceholderConstant() public onlyForked {
         // address(0) selects OBS_ARBITRUM_ONE, which must be the live token.
-        ObscuraLoan p = new ObscuraLoan(address(0), address(0));
+        ObscuraLoan p = new ObscuraLoan(address(0));
         assertEq(address(p.OBS()), OBS_ADDR);
         assertEq(p.OBS_ARBITRUM_ONE(), OBS_ADDR);
+        assertTrue(p.AI_ORACLE() != address(0));
+        assertGt(p.AI_ORACLE().code.length, 0);
+        assertTrue(p.AI_ORACLE_ENABLED());
     }
 
     /// @dev Full lifecycle on real OBS: stake -> borrow -> accrue -> repay,

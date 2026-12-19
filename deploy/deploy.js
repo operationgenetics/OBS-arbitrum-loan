@@ -12,7 +12,6 @@
  *   PRIVATE_KEY   deployer key (required unless --dry-run against a local node)
  *   ARB_RPC_URL   RPC endpoint         (default: https://arb1.arbitrum.io/rpc)
  *   OBS_TOKEN     OBS address          (default: the on-chain constant)
- *   AI_ORACLE     AI scoring signer    (default: 0x0 = AI scoring disabled)
  *   WALLETCONNECT_PROJECT_ID   only for --qr-wc (WalletConnect instead of the
  *                              MetaMask SDK); free from https://dashboard.reown.com
  *
@@ -61,7 +60,6 @@ async function main() {
 
   const rpcUrl   = process.env.ARB_RPC_URL || DEFAULT_RPC;
   const obsToken = ethers.getAddress(process.env.OBS_TOKEN || OBS_DEFAULT);
-  const aiOracle = ethers.getAddress(process.env.AI_ORACLE || ethers.ZeroAddress);
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
 
@@ -69,6 +67,7 @@ async function main() {
   const initBytesBanner = ART.bytecode.length / 2 - 1;
   console.log(`  source     src/ObscuraLoan.sol`);
   console.log(`  library    src/ObscuraPQC.sol  ${c(2, '(internal - inlined, not a separate deploy)')}`);
+  console.log(`  oracle     src/ObscuraAiOracle.sol  ${c(2, '(deployed in constructor, enabled)')}`);
   console.log(`  artifact   deploy/artifacts/ObscuraLoan.json`);
   console.log(`  contract   ${ART.contractName}`);
   console.log(`  build      ${ART.profile} profile, ${(initBytesBanner / 1024).toFixed(2)} KB init code`);
@@ -119,14 +118,9 @@ async function main() {
     return;
   }
 
-  head('AI credit oracle');
-  if (aiOracle === ethers.ZeroAddress) {
-    console.log(`  ${c(2, 'disabled')} - scoring is purely on-chain, NO privileged key exists`);
-  } else {
-    console.log(`  signer     ${aiOracle}`);
-    warn('this key can adjust scores by +/-50 points (bounded; cannot unlock 150% alone)');
-    warn('it is IMMUTABLE - rotating it later requires deploying a new pool');
-  }
+  head('Credit scoring');
+  console.log(`  ${c(2, 'on-chain AI oracle (ObscuraAiOracle) — deployed and enabled automatically')}`);
+  console.log(`  ${c(2, 'earned score 500-850 + bounded AI delta +/-50; no off-chain signer')}`);
 
   head('Deployer');
   let wallet = null;
@@ -152,7 +146,7 @@ async function main() {
 
   head('Cost estimate');
   const factory = new ethers.ContractFactory(ART.abi, ART.bytecode, wallet);
-  const txReq = await factory.getDeployTransaction(obsToken, aiOracle);
+  const txReq = await factory.getDeployTransaction(obsToken);
 
   let gas;
   try {
@@ -232,7 +226,7 @@ async function main() {
     if (!receipt || receipt.status !== 1) { fail('deployment transaction reverted'); return; }
 
     await finish(report.address, report.txHash, receipt, net,
-                 obsToken, aiOracle, report.deployer, provider);
+                 obsToken, report.deployer, provider);
     process.exit(0);
   }
 
@@ -341,7 +335,7 @@ async function main() {
     await link.disconnect(session);
 
     if (!receipt || receipt.status !== 1) { fail('deployment transaction reverted'); return; }
-    await finish(receipt.contractAddress, hash, receipt, net, obsToken, aiOracle, address, provider);
+    await finish(receipt.contractAddress, hash, receipt, net, obsToken, address, provider);
     return;
   }
 
@@ -361,7 +355,7 @@ async function main() {
   }
 
   head('Broadcasting');
-  const contract = await factory.deploy(obsToken, aiOracle);
+  const contract = await factory.deploy(obsToken);
   const tx = contract.deploymentTransaction();
   console.log(`  tx         ${tx.hash}`);
   console.log('  waiting for confirmation...');
@@ -372,16 +366,25 @@ async function main() {
   console.log(`  block      ${receipt.blockNumber}`);
   console.log(`  gas used   ${receipt.gasUsed}`);
 
-  await finish(address, tx.hash, receipt, net, obsToken, aiOracle, wallet.address, provider);
+  await finish(address, tx.hash, receipt, net, obsToken, wallet.address, provider);
 }
 
 /** Post-deploy verification, record keeping and next steps. */
-async function finish(address, txHash, receipt, net, obsToken, aiOracle, deployer, provider) {
+async function finish(address, txHash, receipt, net, obsToken, deployer, provider) {
   head('Post-deploy verification');
   const pool = new ethers.Contract(address, ART.abi, provider);
+  let aiOracle = ethers.ZeroAddress;
+  try { aiOracle = await pool.AI_ORACLE(); } catch { /* reported by check below */ }
   const checks = [
     ['OBS token wired',      async () => (await pool.OBS()).toLowerCase() === obsToken.toLowerCase()],
-    ['AI oracle wired',      async () => (await pool.AI_ORACLE()).toLowerCase() === aiOracle.toLowerCase()],
+    ['AI oracle on-chain & enabled', async () => {
+      const o = await pool.AI_ORACLE();
+      return o !== ethers.ZeroAddress
+        && (await provider.getCode(o)) !== '0x'
+        && (await pool.AI_ORACLE_ENABLED()) === true
+        && (await pool.AI_MAX_DELTA()) === 50n;
+    }],
+    ['AI model = obscura-onchain-ai-v1', async () => (await pool.aiModelVersion()) === 'obscura-onchain-ai-v1'],
     ['top tier = 150% LTV',  async () => (await pool.LTV_TOP_TIER()) === 15000n],
     ['score band 500-850',   async () => (await pool.MIN_CREDIT_SCORE()) === 500n
                                       && (await pool.MAX_CREDIT_SCORE()) === 850n],
@@ -398,6 +401,8 @@ async function finish(address, txHash, receipt, net, obsToken, aiOracle, deploye
     chainId: Number(net.chainId),
     obsToken,
     aiOracle,
+    aiOracleEnabled: true,
+    aiModel: 'obscura-onchain-ai-v1',
     deployer,
     txHash,
     block: receipt.blockNumber,
@@ -411,6 +416,7 @@ async function finish(address, txHash, receipt, net, obsToken, aiOracle, deploye
   fs.writeFileSync(outFile, JSON.stringify(record, null, 2));
 
   console.log(`\n  ${c(1, 'Deployed at ' + address)}`);
+  console.log(`  AI oracle  ${aiOracle} (on-chain, enabled)`);
   console.log(`  block      ${receipt.blockNumber}`);
   console.log(`  gas used   ${receipt.gasUsed}`);
 
@@ -423,7 +429,7 @@ async function finish(address, txHash, receipt, net, obsToken, aiOracle, deploye
   console.log(c(2,
     `    forge verify-contract ${address} src/ObscuraLoan.sol:ObscuraLoan \\\n` +
     `      --chain arbitrum --watch \\\n` +
-    `      --constructor-args $(cast abi-encode "constructor(address,address)" ${obsToken} ${aiOracle})`));
+    `      --constructor-args $(cast abi-encode "constructor(address)" ${obsToken})`));
   console.log('\n  Then seed liquidity: approve OBS, then call stake().\n');
 }
 

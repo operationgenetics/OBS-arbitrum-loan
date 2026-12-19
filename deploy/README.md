@@ -5,7 +5,7 @@ Two paths, same contract and the same preflight checks:
 | | Use when |
 |---|---|
 | **`deploy.js`** | You hold the deployer key in an env var (CI, a server, a hardware-backed signer via RPC). |
-| **`--qr`** | Scan a QR straight into MetaMask. Needs a free WalletConnect project ID. |
+| **`--qr`** | Scan a QR straight into MetaMask (SDK deep link, no signup). |
 | **`index.html`** | You want to sign in **MetaMask** and never expose a private key to a script. |
 
 Both refuse to broadcast until every preflight check passes.
@@ -45,15 +45,21 @@ Environment:
 | `PRIVATE_KEY` | — | Deployer key. Required to broadcast. |
 | `ARB_RPC_URL` | `https://arb1.arbitrum.io/rpc` | RPC endpoint. |
 | `OBS_TOKEN` | `0xa473…D7B0` | OBS address. Defaults to the contract's own constant. |
-| `AI_ORACLE` | `0x0` | AI scoring signer. `0x0` disables AI scoring entirely. |
+
+Credit scoring is entirely on-chain. The constructor deploys and enables an
+immutable deterministic AI credit oracle (`ObscuraAiOracle`) in the same
+transaction. It reads only on-chain borrower features and returns a hard-capped
+±50 point adjustment on top of the earned 500–850 score. There is no off-chain
+signer, owner, pause or other privileged key.
 
 It will not broadcast if the chain is wrong, OBS has no code, OBS is not a
 working ERC-20, the deployer has no ETH, or the constructor reverts in
 simulation. Add `--yes` to skip the interactive prompt (for CI only).
 
-After deploying it re-reads the contract and verifies OBS wiring, oracle
-wiring, the 150% top tier, the 500–850 score band and an empty pool, then
-writes a record to `deploy/deployments/`.
+After deploying it re-reads the contract and verifies OBS wiring, the on-chain
+AI oracle (code present, enabled, model v1, ±50 cap), the 150% top tier, the
+500–850 score band and an empty pool, then writes a record to
+`deploy/deployments/` including the `aiOracle` address.
 
 ---
 
@@ -118,16 +124,17 @@ it via `OBS_TOKEN`.
 ## Path C — scan a QR into MetaMask (`--qr`)
 
 ```bash
-WALLETCONNECT_PROJECT_ID=<id> npm run deploy:qr
+npm run deploy:qr
 ```
 
-Get the ID free at <https://dashboard.reown.com> (sign in, create a project,
-copy the Project ID). It takes about a minute and is needed once.
+`--qr` uses the MetaMask SDK deep link by default and needs no signup. Supply
+`WALLETCONNECT_PROJECT_ID=<id>` (free at <https://dashboard.reown.com>) if you
+want the WalletConnect relay instead (`npm run deploy:qr -- --qr-wc`).
 
-The script runs the full preflight, opens a WalletConnect channel, prints the
-QR, and waits. You scan with MetaMask's scanner, approve the connection, then
-approve the deployment. Your key never leaves the phone; this machine only
-builds the transaction and watches for the receipt.
+The script runs the full preflight, opens a pairing channel, prints the QR, and
+waits. You scan with your phone's camera, approve the connection, then approve
+the deployment. Your key never leaves the phone; this machine only builds the
+transaction and watches for the receipt.
 
 ### Why a project ID is needed at all
 

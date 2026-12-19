@@ -8,6 +8,18 @@
 > The previous version of this file described the pre-rebuild contract and its
 > "PASS 6" design. That contract has been replaced. Every claim below was
 > produced by executing the test suite in this repository, not by inspection.
+>
+> **Production build note (2026-12-19):** The optional off-chain AI scoring
+> oracle was replaced with an always-on **on-chain AI oracle**
+> (`src/ObscuraAiOracle.sol`). `ObscuraLoan` deploys it in its constructor and
+> wires it as immutable `AI_ORACLE`; it returns a hard-bounded ±50 adjustment
+> from on-chain repayment, interest, tenure, PQC-enrolment and default
+> features. Effective credit score = `clamp(earnedScore + aiDelta, 500, 850)`.
+> There is no owner, pause, upgrade, parameter setter, off-chain signer or
+> other privileged key. The build also drops an unused PQC-verifier
+> constructor argument and restores the live verified OBS address
+> `0xa473…D7B0`. All tests (unit, fork and stateful invariants) are green
+> under both default and production (`via_ir`) profiles.
 
 ---
 
@@ -307,16 +319,30 @@ now takes roughly **two years** of continuous, well-behaved borrowing. That is
 deliberate; 150% unsecured credit should be expensive to earn. The increments
 in `_repayIncrement` are the knob if you want it faster.
 
-**AI layer (bounded).** An optional oracle signs an EIP-712 attestation applying
-a **±50 point** adjustment, with expiry and a per-user nonce. Constraints:
+**On-chain AI layer (always enabled, bounded).** The constructor deploys a
+deterministic on-chain credit-risk model contract (`ObscuraAiOracle`) and wires
+it as immutable `AI_ORACLE`. It has no owner, no state, makes no external calls
+and accepts no off-chain signatures. It maps on-chain borrower features to a
+hard-capped **±50 point** adjustment:
 
-- It can never unlock the 150% tier alone (`onchain-score` gate requires 800
-  *earned*).
-- Attestations expire (≤ 7 days) and are non-replayable.
-- A default zeroes any live uplift.
-- **A fully compromised oracle cannot pause, drain, or re-parameterise the pool.**
-- Pass `address(0)` at deployment to disable AI scoring entirely, leaving **no
-  privileged key of any kind**.
+| Feature | Weight |
+|---|---|
+| Completed interest-paying loans | +3 each (max +15) |
+| Cumulative interest paid | +4 / +8 / +12 / +16 / +20 by OBS threshold |
+| Hybrid PQC enrolment | +5 |
+| Tenure after a paid full repayment | +1 per 30 days (max +10) |
+| Defaults | −25 each (max −50) |
+
+Constraints:
+
+- Effective score is clamped to 500–850 and can never unlock the 150% tier
+  alone (`onchain-score` gate still requires 800 *earned* points).
+- Maximum positive adjustment is exactly +50, enough only to bridge an earned
+  score of 800–849 to the 850 effective ceiling.
+- Defaults drive the adjustment negative and are also slashed from the earned
+  score.
+- **No privileged key exists**: no owner, no off-chain signer, no expiry race,
+  no replay surface, no admin pause or parameter change.
 
 ---
 
@@ -460,8 +486,9 @@ drift from `src/`.
 Neither will broadcast unless the chain is Arbitrum One, OBS has code and
 responds as an ERC-20 with non-zero supply, the deployer holds ETH, **and the
 constructor succeeds in simulation**. After deploying, both re-read the
-contract and verify OBS wiring, oracle wiring, the 150% top tier, the 500–850
-band, and an empty pool.
+contract and verify OBS wiring, the on-chain AI oracle (code present, enabled,
+model v1, ±50 cap), the 150% top tier, the 500–850 band, and an empty pool;
+records include the `aiOracle` address.
 
 **Verified in this session:**
 

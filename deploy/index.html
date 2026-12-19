@@ -57,8 +57,10 @@
     <h2>2 &middot; Constructor arguments</h2>
     <label for="obs">OBS token &mdash; the pool's only asset (immutable)</label>
     <input id="obs" value="0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0" spellcheck="false">
-    <label for="ai">AI scoring oracle &mdash; leave as the zero address to disable AI scoring entirely</label>
-    <input id="ai" value="0x0000000000000000000000000000000000000000" spellcheck="false">
+    <p style="color:var(--dim);margin:10px 0 0;font-size:12px">
+      The on-chain AI credit oracle (<code>ObscuraAiOracle</code>) is deployed automatically by the
+      constructor and enabled &mdash; no off-chain signer or extra transaction.
+    </p>
     <div class="btns"><button id="preflight" class="ghost" disabled>Run preflight</button></div>
   </div>
 
@@ -72,7 +74,7 @@
     <p style="margin:0 0 12px">
       <b>This is irreversible.</b> ObscuraLoan has no owner, no pause and no upgrade path.
       Once deployed, nothing about it can be changed &mdash; including the OBS address and the
-      AI oracle. A bug found later cannot be contained by anyone.
+      on-chain AI oracle. A bug found later cannot be contained by anyone.
     </p>
     <div class="btns"><button id="deploy" disabled>Deploy to Arbitrum One</button></div>
     <div id="result" style="margin-top:14px"></div>
@@ -155,7 +157,6 @@ $('preflight').onclick = async () => {
   $('deploy').disabled = true;
   try {
     const obs = ethers.getAddress($('obs').value.trim());
-    const ai  = ethers.getAddress($('ai').value.trim());
 
     out.push(chainId === 42161
       ? ['ok', 'Connected to Arbitrum One (42161)']
@@ -182,18 +183,16 @@ $('preflight').onclick = async () => {
       }
     }
 
-    out.push(ai === ethers.ZeroAddress
-      ? ['ok', 'AI oracle disabled — scoring is purely on-chain and no privileged key will exist']
-      : ['warn', 'AI oracle set. It is IMMUTABLE and can shift scores by ±50 points (it cannot unlock 150% alone).']);
-
     const bal = await provider.getBalance(account);
     out.push(bal > 0n ? ['ok', `Deployer holds ${Number(ethers.formatEther(bal)).toFixed(6)} ETH for gas`]
                       : ['err', 'Deployer has no ETH for gas']);
 
     // Simulate the constructor before asking anyone to sign.
+    out.push(['ok', 'On-chain AI credit oracle deploys enabled with the pool (bounded +/-50, no off-chain signer)']);
+
     const factory = new ethers.ContractFactory(
       window.OBSCURA_LOAN_ARTIFACT.abi, window.OBSCURA_LOAN_ARTIFACT.bytecode, signer);
-    const txReq = await factory.getDeployTransaction(obs, ai);
+    const txReq = await factory.getDeployTransaction(obs);
     try {
       const gas = await provider.estimateGas({ ...txReq, from: account });
       const fee = await provider.getFeeData();
@@ -211,7 +210,6 @@ $('preflight').onclick = async () => {
 
 $('deploy').onclick = async () => {
   const obs = ethers.getAddress($('obs').value.trim());
-  const ai  = ethers.getAddress($('ai').value.trim());
   if (prompt('Type DEPLOY to confirm this irreversible mainnet deployment:') !== 'DEPLOY') return;
 
   $('deploy').disabled = true;
@@ -219,7 +217,7 @@ $('deploy').onclick = async () => {
   try {
     const factory = new ethers.ContractFactory(
       window.OBSCURA_LOAN_ARTIFACT.abi, window.OBSCURA_LOAN_ARTIFACT.bytecode, signer);
-    const contract = await factory.deploy(obs, ai);
+    const contract = await factory.deploy(obs);
     const tx = contract.deploymentTransaction();
     $('result').innerHTML =
       `<div style="color:var(--dim)">Broadcast. Waiting for confirmation…</div>
@@ -228,14 +226,19 @@ $('deploy').onclick = async () => {
     const address = await contract.getAddress();
 
     const pool = new ethers.Contract(address, window.OBSCURA_LOAN_ARTIFACT.abi, provider);
-    const [wiredObs, wiredAi, topTier, minS, maxS] = await Promise.all([
-      pool.OBS(), pool.AI_ORACLE(), pool.LTV_TOP_TIER(), pool.MIN_CREDIT_SCORE(), pool.MAX_CREDIT_SCORE(),
+    const [wiredObs, aiOracle, aiEnabled, aiModel, aiMax, topTier, minS, maxS] = await Promise.all([
+      pool.OBS(), pool.AI_ORACLE(), pool.AI_ORACLE_ENABLED(), pool.aiModelVersion(),
+      pool.AI_MAX_DELTA(), pool.LTV_TOP_TIER(), pool.MIN_CREDIT_SCORE(), pool.MAX_CREDIT_SCORE(),
     ]);
+    const aiCode = await provider.getCode(aiOracle);
     const verified = wiredObs.toLowerCase() === obs.toLowerCase()
-                  && wiredAi.toLowerCase() === ai.toLowerCase()
+                  && aiOracle !== ethers.ZeroAddress && aiCode !== '0x'
+                  && aiEnabled === true && aiMax === 50n
+                  && aiModel === 'obscura-onchain-ai-v1'
                   && topTier === 15000n && minS === 500n && maxS === 850n;
 
-    const record = { contract:'ObscuraLoan', address, chainId, obsToken:obs, aiOracle:ai,
+    const record = { contract:'ObscuraLoan', address, chainId, obsToken:obs,
+                     aiOracle, aiOracleEnabled:true, aiModel:'obscura-onchain-ai-v1',
                      deployer:account, txHash:tx.hash, timestamp:new Date().toISOString() };
 
     // Report back so deploy.js can verify on-chain and write the record itself.
@@ -248,12 +251,13 @@ $('deploy').onclick = async () => {
     $('result').innerHTML = `
       <div class="row"><span class="k">Deployed at</span><span class="v">${address}</span></div>
       <div class="row"><span class="k">Transaction</span><span class="v">${tx.hash}</span></div>
+      <div class="row"><span class="k">AI oracle (enabled)</span><span class="v">${aiOracle}</span></div>
       <div class="row"><span class="k">On-chain state</span><span class="v">${verified ? 'verified' : 'MISMATCH — inspect before use'}</span></div>
       <p><a href="https://arbiscan.io/address/${address}" target="_blank" rel="noopener">View on Arbiscan</a></p>
       <p style="color:var(--dim);margin-bottom:6px">Verify the source:</p>
       <pre>forge verify-contract ${address} src/ObscuraLoan.sol:ObscuraLoan \\
   --chain arbitrum --watch \\
-  --constructor-args $(cast abi-encode "constructor(address,address)" ${obs} ${ai})</pre>
+  --constructor-args $(cast abi-encode "constructor(address)" ${obs})</pre>
       <p style="color:var(--dim);margin-bottom:6px">Deployment record:</p>
       <pre>${JSON.stringify(record, null, 2)}</pre>`;
   } catch (e) {

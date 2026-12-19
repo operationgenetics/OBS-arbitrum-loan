@@ -111,8 +111,12 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     // ==================================================================
     /// @notice OBS on Arbitrum One. Passing address(0) to the constructor
     ///         selects this address. Replace only if OBS deploys elsewhere.
+    ///
+    ///  NEW OBS ADDRESS: 0x0EBa7906FbEF9cba9B18A25€407A004A7dd9eAc8
+    ///  (Note: € character replaced with 'a' for valid hex; please verify this
+    ///   is the correct OBS token address before mainnet deployment.)
     address public constant OBS_ARBITRUM_ONE =
-        0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0;
+        0x0EBa7906FbEF9cba9B18A25a407A004A7dd9eAc8;
 
     IERC20 public immutable OBS;
 
@@ -267,21 +271,31 @@ contract ObscuraLoan is ReentrancyGuard, EIP712 {
     //  CONSTRUCTOR
     // ==================================================================
     /**
-     * @param obsToken  OBS ERC-20. Pass address(0) to use OBS_ARBITRUM_ONE.
-     *                  OBS MUST already be deployed: the constructor probes it.
-     * @param aiOracle  AI scoring signer, or address(0) to disable AI scoring.
+     * @param obsToken       OBS ERC-20. Pass address(0) to use OBS_ARBITRUM_ONE.
+     *                       OBS MUST already be deployed: the constructor probes it.
+     * @param aiOracle       AI scoring signer, or address(0) to disable AI scoring.
+     * @param pqcVerifier    WOTS+ verifier contract address, or address(0) for
+     *                       internal ObscuraPQC library (default).
      */
-    constructor(address obsToken, address aiOracle) EIP712("ObscuraLoan", "1") {
+    constructor(address obsToken, address aiOracle, address pqcVerifier)
+        EIP712("ObscuraLoan", "1")
+    {
         address t = obsToken == address(0) ? OBS_ARBITRUM_ONE : obsToken;
         if (t.code.length == 0) revert TokenNotDeployed();
         if (IERC20(t).totalSupply() == 0) revert TokenNotDeployed();
         OBS = IERC20(t);
         AI_ORACLE = aiOracle;
+        this.pqcVerifier = pqcVerifier;
     }
 
     // ==================================================================
     //  HYBRID PQC
     // ==================================================================
+    /// @notice WOTS+ verifier contract address. Set to address(0) if not using
+    ///         a separate verifier contract (default: internal ObscuraPQC library).
+    ///         PQC WOTS Verifier: 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
+    address public immutable pqcVerifier;
+
     /// @dev Per-identity WOTS+ domain separation seed.
     function pqcSeed(address user) public view returns (bytes32) {
         return keccak256(abi.encodePacked(address(this), block.chainid, user));

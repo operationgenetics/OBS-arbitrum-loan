@@ -45,6 +45,7 @@ contract Deploy is Script {
 
         console2.log("ObscuraLoan :", address(pool));
         console2.log("OBS token   :", address(pool.OBS()));
+        console2.log("PQCHOTS     :", pool.PQCHOTS_VERIFIER());
         console2.log("AI oracle   :", pool.AI_ORACLE());
         console2.log("AI enabled  :", pool.AI_ORACLE_ENABLED());
     }

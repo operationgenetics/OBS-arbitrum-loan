@@ -28,7 +28,10 @@ const ART = require('./artifacts/ObscuraLoan.json');
 
 const ARBITRUM_ONE = 42161n;
 const DEFAULT_RPC  = 'https://arb1.arbitrum.io/rpc';
-const OBS_DEFAULT  = '0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0';
+const OBS_DEFAULT  = '0x57f77AeD5605Be539C055A56fB267D38d794Ec4A';
+// Recorded on-chain as ObscuraLoan.PQCHOTS_VERIFIER (documentation constant;
+// PQC verification itself runs in the inlined ObscuraPQC library).
+const PQC_VERIFIER = '0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588';
 
 const argv    = process.argv.slice(2);
 const QR_WEB  = argv.includes('--qr-web');   // fallback: local page + link QR
@@ -70,6 +73,7 @@ async function main() {
   console.log(`  oracle     src/ObscuraAiOracle.sol  ${c(2, '(deployed in constructor, enabled)')}`);
   console.log(`  artifact   deploy/artifacts/ObscuraLoan.json`);
   console.log(`  contract   ${ART.contractName}`);
+  console.log(`  pqc        ObscuraPQC library (inlined) + PqchotsVerifier ${PQC_VERIFIER}`);
   console.log(`  build      ${ART.profile} profile, ${(initBytesBanner / 1024).toFixed(2)} KB init code`);
   console.log(`  codehash   ${ethers.keccak256(ART.bytecode)}`);
   console.log(`  ${c(2, 'NOT deployed: src/OBSGov.sol, src/ObscuraLoanGovernor.sol')}`);
@@ -401,6 +405,7 @@ async function finish(address, txHash, receipt, net, obsToken, deployer, provide
     chainId: Number(net.chainId),
     obsToken,
     aiOracle,
+    pqcVerifier: PQC_VERIFIER,
     aiOracleEnabled: true,
     aiModel: 'obscura-onchain-ai-v1',
     deployer,

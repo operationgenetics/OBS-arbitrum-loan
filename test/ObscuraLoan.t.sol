@@ -846,7 +846,11 @@ contract TermsAndDeployTest is Base {
     }
 
     function test_ObsPlaceholderConstantIsTheGivenAddress() public view {
-        assertEq(pool.OBS_ARBITRUM_ONE(), 0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0);
+        assertEq(pool.OBS_ARBITRUM_ONE(), 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A);
+    }
+
+    function test_PqchotsVerifierConstantIsTheGivenAddress() public view {
+        assertEq(pool.PQCHOTS_VERIFIER(), 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588);
     }
 
     function test_DeployRevertsIfObsNotDeployed() public {
@@ -892,5 +896,119 @@ contract TermsAndDeployTest is Base {
         assertFalse(hasAiApply, "off-chain AI scoring must not exist");
         assertTrue(pool.AI_ORACLE() != address(0), "on-chain AI oracle must exist");
         assertTrue(pool.AI_ORACLE_ENABLED(), "on-chain AI oracle must be enabled");
+    }
+}
+
+/*//////////////////////////////////////////////////////////////
+                   END-TO-END LOAN ECOSYSTEM
+//////////////////////////////////////////////////////////////*/
+/**
+ * @dev Every other suite proves one slice of the product. This walks the whole
+ *      loop the dapp promises, in one sequence, with real token movement at
+ *      each step:
+ *
+ *        stake -> AI-priced borrowing -> top tier unlocked by the AI delta
+ *              -> default -> permissionless liquidation
+ *              -> both credit layers penalise and re-lock the tier
+ *              -> reserve absorbs the shortfall -> staker exits whole.
+ *
+ *      The point is composition: each phase's output is the next phase's
+ *      input, so a break anywhere in the chain fails the test.
+ */
+contract EcosystemTest is Base {
+    function test_EcosystemStakeAiBorrowLiquidateAndExit() public {
+        // 1 -- liquidity and a second staker join the pool.
+        _stake(carol, 5_000_000e18);
+        assertGt(pool.availableLiquidity(), 0, "pool has no lendable cash");
+
+        // 2 -- bob earns standing with eight real, fully served 90-day loans.
+        _climbToTier3(bob);
+        uint256 earned = pool.earnedScore(bob);
+        assertEq(earned, 820);
+        assertLt(earned, 850, "earned score alone must fall short of the top tier");
+
+        // 3 -- the on-chain AI delta is what closes that gap. Without it the
+        //      credit-score gate (effective < 850) rejects the top tier and the
+        //      ceiling sits at the 125% earned-score tier instead of 150%.
+        assertGt(pool.aiDelta(bob), 0, "AI delta must be live");
+        assertGt(pool.creditScore(bob), earned, "effective score must exceed earned");
+        assertEq(pool.creditScore(bob), 850);
+        assertEq(pool.scoreLtvCeiling(bob), 15_000);
+        assertEq(pool.LTV_TIER_3(), 12_500);
+
+        // 4 -- PQC enrolment and a funded reserve clear the remaining gates.
+        _enrolPqc(bob);
+        _fundReserve(2_000e18);
+        (bool ok,) = pool.loanEligibility(bob, 1_500e18, 1_000e18);
+        assertTrue(ok, "AI-boosted borrower must clear every top-tier gate");
+
+        // 5 -- borrow 150% LTV, priced off the AI-lifted score rather than the
+        //      earned one: 200 bps at 850 versus 612 bps at 820.
+        uint256 liqCash = obs.balanceOf(liq);
+        _borrowPq(bob, 1_500e18, 1_000e18, ObscuraLoan.LoanTerm.Days30);
+
+        (,,,,,, uint256 rate,,,,, bool isTop) = pool.loans(bob);
+        assertTrue(isTop, "loan must be flagged top tier");
+        assertEq(rate, pool.annualRateFor(850, ObscuraLoan.LoanTerm.Days30));
+        assertLt(rate, pool.annualRateFor(earned, ObscuraLoan.LoanTerm.Days30),
+            "AI delta must price the loan below the earned-score rate");
+
+        (bool can,) = pool.isLiquidatable(bob);
+        assertFalse(can, "fresh top-tier loan must be healthy");
+        assertEq(pool.totalUnsecuredOut(), 500e18);
+
+        // 6 -- miss the term: past maturity plus grace the loan is liquidatable.
+        _advance(30 days + pool.GRACE_PERIOD() + 1);
+        string memory why;
+        (can, why) = pool.isLiquidatable(bob);
+        assertTrue(can, "expired loan must be liquidatable");
+        assertEq(why, "past-maturity");
+
+        // 7 -- anyone may liquidate, and the waterfall must move real OBS.
+        //      collateral 1000 - 5% bounty = 950 against 1500 principal, so the
+        //      550 shortfall comes out of the reserve and never the stakers.
+        uint256 bobCash = obs.balanceOf(bob);
+        uint256 reserve = pool.insuranceReserve();
+        assertGe(reserve, 550e18, "reserve must be able to cover the shortfall");
+        int256 deltaBefore = pool.aiDelta(bob);
+
+        vm.prank(liq);
+        pool.liquidate(bob);
+
+        assertEq(obs.balanceOf(liq), liqCash + 50e18, "liquidator did not earn the bounty");
+        assertEq(obs.balanceOf(bob), bobCash, "no surplus on a shortfall loan");
+        assertEq(pool.insuranceReserve(), reserve - 550e18, "reserve did not absorb the loss");
+        assertEq(pool.totalCollateralHeld(), 0, "collateral not released");
+        assertEq(pool.totalPrincipalOut(), 0, "principal not written off");
+        assertEq(pool.totalUnsecuredOut(), 0, "unsecured exposure not cleared");
+        assertEq(pool.totalTopTierPrincipal(), 0, "top-tier exposure not cleared");
+        assertEq(pool.defaults(bob), 1, "default not recorded");
+
+        // 8 -- both credit layers felt it: the earned score is slashed for a
+        //      150% origination and the AI delta drops on the default signal.
+        assertEq(pool.earnedScore(bob), 620, "earned score must be slashed 820 -> 620");
+        assertLt(pool.aiDelta(bob), deltaBefore, "AI must register the default");
+        assertLt(pool.creditScore(bob), 700, "620 + at most +50 cannot reach tier 2");
+        assertEq(pool.scoreLtvCeiling(bob), 7_500);
+
+        // 9 -- the tier he just used is closed to him now.
+        string memory blockedBy;
+        (ok, blockedBy) = pool.loanEligibility(bob, 1_500e18, 1_000e18);
+        assertFalse(ok, "defaulted borrower must not reopen the top tier");
+        assertEq(blockedBy, "onchain-score");
+
+        // 10 -- the pool still covers everything it owes, and the staker who
+        //       funded it walks away with at least her principal.
+        (uint256 cash, uint256 collateralOwed, uint256 reserveOwed,) = pool.solvency();
+        assertGe(cash, collateralOwed + reserveOwed, "pool must cover what it owes");
+
+        uint256 aliceAssets = pool.convertToAssets(pool.shares(alice));
+        assertGe(aliceAssets, 10_000_000e18, "staker principal must survive the default");
+
+        uint256 aliceCash = obs.balanceOf(alice);
+        _unstake(alice, pool.shares(alice) / 2);
+        uint256 received = obs.balanceOf(alice) - aliceCash;
+        assertGt(received, 0, "staker exit must pay out");
+        assertApproxEqRel(received * 2, aliceAssets, 0.001e18);
     }
 }

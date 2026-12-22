@@ -18,8 +18,15 @@
 > There is no owner, pause, upgrade, parameter setter, off-chain signer or
 > other privileged key. The build also drops an unused PQC-verifier
 > constructor argument and restores the live verified OBS address
-> `0xa473…D7B0`. All tests (unit, fork and stateful invariants) are green
+> `0x57f7…Ec4A` (§9). All tests (unit, fork and stateful invariants) are green
 > under both default and production (`via_ir`) profiles.
+>
+> **Address update (2026-12-22):** OBS is read from `0x57f7…Ec4A`, and the
+> external PqchotsVerifier `0x5158…4588` is recorded on-chain as the
+> `PQCHOTS_VERIFIER` constant. That constant is **documentation, not a code
+> path**: PQC verification still runs in the inlined `ObscuraPQC` library, so
+> no new external trust dependency was introduced (§4). It replaces the
+> previous placeholder `0xa473…D7B0`.
 
 ---
 
@@ -349,7 +356,7 @@ Constraints:
 ## 7a. Verified against the live OBS token
 
 `test/ForkArbitrum.t.sol` runs against a fork of **Arbitrum One** using the real
-token at `0xa473…D7B0`. Confirmed on-chain:
+token at `0x57f7…Ec4A`. Confirmed on-chain:
 
 | Check | Result |
 |---|---|
@@ -357,7 +364,7 @@ token at `0xa473…D7B0`. Confirmed on-chain:
 | Token | **Obscura (OBS)**, 18 decimals, 100,000,000,000 supply |
 | Fee-on-transfer? | **No** — a 1,000 OBS transfer arrives as exactly 1,000 |
 | `address(0)` constructor | resolves to the live OBS address |
-| Full lifecycle | stake → borrow 1M → accrue 1y → repay: staker **+474,999.99 OBS**, borrower 500 → 675, ceiling 50% → 75% |
+| Full lifecycle | stake → borrow 1M → accrue 1y → repay: staker **+474,999.99 OBS**, borrower earned 500 → 675 (effective 708 with AI delta +33), LTV ceiling 50% → 100% |
 | Liquidation | real OBS moved: **50,000 bounty** to liquidator, **844,794 surplus** returned to borrower |
 | Hybrid PQC | enrolment enforced; unsigned action rejected on a real fork |
 
@@ -415,26 +422,54 @@ assumed. The suite skips itself cleanly when no RPC is available.
 
 ---
 
-## 9. OBS token placeholder
+## 9. OBS token address and PqchotsVerifier
 
 ```solidity
 address public constant OBS_ARBITRUM_ONE =
-    0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0;
+    0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
+
+address public constant PQCHOTS_VERIFIER =
+    0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
 ```
 
-Passing `address(0)` to the constructor selects this address. The constructor
-probes `code.length` and `totalSupply()` and reverts with `TokenNotDeployed`
-otherwise, so a pool can never be pointed at an empty address.
+Passing `address(0)` to the constructor selects `OBS_ARBITRUM_ONE`. The
+constructor probes `code.length` and `totalSupply()` and reverts with
+`TokenNotDeployed` otherwise, so a pool can never be pointed at an empty address.
 
-**Status: OBS is already deployed and live at this address on Arbitrum One** —
-"Obscura" (OBS), 18 decimals, 1e29 base-unit supply, no `owner()` and no
-`paused()` surface. It is not fee-on-transfer (§7a). No placeholder swap is
-needed; the constant is correct as compiled.
+**Status: OBS is deployed and live at `0x57f7…Ec4A` on Arbitrum One** — verified
+against `https://arb1.arbitrum.io/rpc` on 2026-12-22:
+
+| Check | Result |
+|---|---|
+| `eth_getCode` | 23,977 bytes of contract code |
+| `name()` | `Obscura` |
+| `symbol()` | `OBS` |
+| `decimals()` | `18` |
+| `totalSupply()` | `100,000,000,000 × 10^18` = 1e29 base units |
+
+The previous placeholder `0xa473…D7B0` is *also* still a live contract (23,647
+bytes) — a second OBS deployment exists on-chain. The constant, the fork test
+(`test/ForkArbitrum.t.sol`) and both deploy paths now all name `0x57f7…Ec4A`,
+so there is no ambiguity about which one the pool reads. Confirm with your own
+RPC before deploying: this report records what was observed, not a guarantee.
+
+**PqchotsVerifier `0x5158…4588`** — verified live on the same RPC (1,844 bytes
+of code). It is exposed as `PQCHOTS_VERIFIER()` so the address travels with the
+bytecode and is readable on-chain.
+
+> **It is a documentation constant, not a code path.** PQC verification still
+> runs in the inlined `ObscuraPQC` library inside `_pqcGate`; nothing in the
+> contract calls `0x5158…4588`. An earlier revision stored an external
+> verifier as a constructor argument and dropped it as unused — this restores
+> the address as data only. Making the pool *call* an external verifier would
+> add a trust dependency the contract currently does not have, and needs the
+> verifier's ABI and an explicit decision. Do not assume it is wired in.
 
 OBS must be a **plain, non-rebasing, non-fee-on-transfer ERC-20**. Fee-on-transfer
 is rejected at runtime (`test_FeeOnTransferTokenRejectedAtBorrow`), but a
 *rebasing* token would silently corrupt accounting and is not detectable at
-deployment. Do not point this pool at one.
+deployment. Do not point this pool at one. Fee-on-transfer behaviour on the
+live token is covered by `test_Fork_ObsIsNotFeeOnTransfer`.
 
 ---
 

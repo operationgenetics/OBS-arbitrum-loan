@@ -44,7 +44,7 @@ Environment:
 |---|---|---|
 | `PRIVATE_KEY` | — | Deployer key. Required to broadcast. |
 | `ARB_RPC_URL` | `https://arb1.arbitrum.io/rpc` | RPC endpoint. |
-| `OBS_TOKEN` | `0xa473…D7B0` | OBS address. Defaults to the contract's own constant. |
+| `OBS_TOKEN` | `0x57f7…Ec4A` | OBS address. Defaults to the contract's own constant. |
 
 Credit scoring is entirely on-chain. The constructor deploys and enables an
 immutable deterministic AI credit oracle (`ObscuraAiOracle`) in the same

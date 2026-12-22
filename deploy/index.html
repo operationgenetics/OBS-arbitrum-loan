@@ -56,10 +56,13 @@
   <div class="card">
     <h2>2 &middot; Constructor arguments</h2>
     <label for="obs">OBS token &mdash; the pool's only asset (immutable)</label>
-    <input id="obs" value="0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0" spellcheck="false">
+    <input id="obs" value="0x57f77AeD5605Be539C055A56fB267D38d794Ec4A" spellcheck="false">
     <p style="color:var(--dim);margin:10px 0 0;font-size:12px">
       The on-chain AI credit oracle (<code>ObscuraAiOracle</code>) is deployed automatically by the
       constructor and enabled &mdash; no off-chain signer or extra transaction.
+      PqchotsVerifier is recorded on-chain as <code>PQCHOTS_VERIFIER()</code>
+      (0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588); verification runs in the inlined
+      <code>ObscuraPQC</code> library.
     </p>
     <div class="btns"><button id="preflight" class="ghost" disabled>Run preflight</button></div>
   </div>
@@ -89,7 +92,7 @@ const ARBITRUM_ONE = {
   rpcUrls: ['https://arb1.arbitrum.io/rpc'],
   blockExplorerUrls: ['https://arbiscan.io'],
 };
-const OBS_CONSTANT = '0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0';
+const OBS_CONSTANT = '0x57f77AeD5605Be539C055A56fB267D38d794Ec4A';
 const ERC20_ABI = [
   'function name() view returns (string)',
   'function symbol() view returns (string)',

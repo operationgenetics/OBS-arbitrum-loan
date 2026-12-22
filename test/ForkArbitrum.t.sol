@@ -18,7 +18,7 @@ import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
  *         Run: forge test --match-path test/ForkArbitrum.t.sol -vv
  */
 contract ForkArbitrumTest is Test {
-    address constant OBS_ADDR = 0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0;
+    address constant OBS_ADDR = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
 
     IERC20 obs = IERC20(OBS_ADDR);
     ObscuraLoan pool;
@@ -112,6 +112,8 @@ contract ForkArbitrumTest is Test {
         assertGt(pool.earnedScore(bob), 500, "repayment earned no credit");
         emit log_named_decimal_uint("staker gain (OBS)", poolValue1 - poolValue0, 18);
         emit log_named_uint("bob score after 1y repay", pool.earnedScore(bob));
+        emit log_named_int("bob aiDelta", pool.aiDelta(bob));
+        emit log_named_uint("bob effective score", pool.creditScore(bob));
         emit log_named_uint("bob LTV ceiling bps", pool.scoreLtvCeiling(bob));
 
         // staker can actually withdraw principal + yield in real OBS

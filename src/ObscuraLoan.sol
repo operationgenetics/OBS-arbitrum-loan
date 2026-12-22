@@ -122,7 +122,20 @@ contract ObscuraLoan is ReentrancyGuard {
     /// @notice OBS on Arbitrum One. Passing address(0) to the constructor
     ///         selects this address. Replace only if OBS deploys elsewhere.
     address public constant OBS_ARBITRUM_ONE =
-        0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0;
+        0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
+
+    /// @notice PqchotsVerifier on Arbitrum One — the external post-quantum
+    ///         (PQ hash-based one-time signature) verifier contract.
+    ///
+    ///         Recorded here so the address travels with the bytecode and is
+    ///         readable on-chain via `PQCHOTS_VERIFIER()`. Verification itself
+    ///         still runs in the internal `ObscuraPQC` library (see §4 of the
+    ///         contract header): an external call would add a trust dependency
+    ///         that this contract, by design, does not have. Pointing the pool
+    ///         at the external verifier is therefore an explicit future change,
+    ///         not an accident of configuration.
+    address public constant PQCHOTS_VERIFIER =
+        0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
 
     IERC20 public immutable OBS;
 
